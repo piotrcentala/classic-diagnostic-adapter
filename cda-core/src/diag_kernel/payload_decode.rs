@@ -178,11 +178,17 @@ impl<S: SecurityPlugin> PayloadDecoder for EcuManager<S> {
                 }
             }
 
+            let (base_offset, runtime_positions) = match self.raw_payload_offset(&params) {
+                Some(offset) => (offset as usize, HashMap::default()),
+                None => self.runtime_raw_payload_offset(&mapped_service, &params, &payload.data)?,
+            };
             let raw_uds_payload = {
-                let base_offset = self.raw_payload_offset(&params);
-                uds_payload.data()?.get(base_offset as usize..).ok_or(
-                    DiagServiceError::BadPayload("Payload offset out of bounds".to_owned()),
-                )?
+                uds_payload
+                    .data()?
+                    .get(base_offset..)
+                    .ok_or(DiagServiceError::BadPayload(
+                        "Payload offset out of bounds".to_owned(),
+                    ))?
             }
             .to_vec();
 
@@ -215,15 +221,21 @@ impl<S: SecurityPlugin> PayloadDecoder for EcuManager<S> {
                     )
                 })?;
 
-                if param.has_byte_position() {
+                let context = if param.has_byte_position() {
                     uds_payload.set_last_read_byte_pos(param.byte_position() as usize);
-                }
+                    ParamContext::new(&param, 0)
+                } else if let Some(position) = runtime_positions.get(&param.id()) {
+                    uds_payload.set_last_read_byte_pos(*position);
+                    ParamContext::new(&param, *position).with_relative_position()
+                } else {
+                    ParamContext::new(&param, 0)
+                };
                 match self.map_param_from_uds(
                     &mapped_service,
                     short_name,
                     &mut uds_payload,
                     &mut data,
-                    ParamContext::new(&param, 0),
+                    context,
                 ) {
                     Ok(()) => {}
                     Err(DiagServiceError::DataError(error)) => {
@@ -452,17 +464,143 @@ impl<S: SecurityPlugin> EcuManager<S> {
     pub(in crate::diag_kernel) fn raw_payload_offset(
         &self,
         params: &[datatypes::Parameter],
-    ) -> u32 {
-        super::param_metadata::effective_byte_positions(params)
-            .into_iter()
-            .filter(|(param, _)| {
-                param.semantic().is_some_and(|semantic| {
-                    semantic == self.database_naming_convention.semantics.data
-                })
-            })
-            .filter_map(|(_, position)| position)
-            .min()
-            .unwrap_or(0)
+    ) -> Option<u32> {
+        let positions = super::param_metadata::effective_byte_positions(params);
+        let offset = super::param_metadata::resolved_data_offset(positions.iter().map(
+            |(param, position)| {
+                (
+                    param.semantic().is_some_and(|semantic| {
+                        semantic == self.database_naming_convention.semantics.data
+                    }),
+                    *position,
+                )
+            },
+        ));
+        match offset {
+            super::param_metadata::DataOffset::NoData => Some(0),
+            super::param_metadata::DataOffset::Known(position) => Some(position),
+            super::param_metadata::DataOffset::Unknown => None,
+        }
+    }
+
+    /// Resolve ambiguous DATA positions by decoding the preceding variable fields.
+    fn runtime_raw_payload_offset(
+        &self,
+        service: &datatypes::DiagService<'_>,
+        params: &[datatypes::Parameter<'_>],
+        bytes: &[u8],
+    ) -> Result<(usize, HashMap<u32, usize>), DiagServiceError> {
+        let is_data = |param: &datatypes::Parameter<'_>| {
+            param
+                .semantic()
+                .is_some_and(|semantic| semantic == self.database_naming_convention.semantics.data)
+        };
+        let Some(last_data) = params.iter().rposition(is_data) else {
+            return Ok((0, HashMap::default()));
+        };
+        let mut payload = Payload::new(bytes);
+        let mut decoded = HashMap::default();
+        let mut next_position = Some(0usize);
+        let mut data_offset: Option<usize> = None;
+        let mut positions = HashMap::default();
+
+        for (index, param) in params.iter().enumerate().take(last_data.saturating_add(1)) {
+            let position = if param.has_byte_position() {
+                param.byte_position() as usize
+            } else {
+                next_position.ok_or_else(|| {
+                    DiagServiceError::InvalidDatabase(
+                        "Cannot determine response parameter position".to_owned(),
+                    )
+                })?
+            };
+            positions.insert(param.id(), position);
+            if is_data(param) {
+                data_offset = Some(data_offset.map_or(position, |offset| offset.min(position)));
+            }
+            if index == last_data {
+                break;
+            }
+            let next_is_unpositioned = params
+                .get(index.saturating_add(1))
+                .is_some_and(|next| !next.has_byte_position());
+            let param_type = param.param_type()?;
+            let is_key = matches!(
+                param_type,
+                datatypes::ParamType::LengthKey | datatypes::ParamType::TableKey
+            );
+            if !next_is_unpositioned && !is_key {
+                next_position = None;
+                continue;
+            }
+            if !is_key && let Some(length) = super::param_metadata::static_byte_length(param) {
+                next_position = position.checked_add(length as usize);
+                continue;
+            }
+            if matches!(
+                param_type,
+                datatypes::ParamType::Dynamic
+                    | datatypes::ParamType::TableEntry
+                    | datatypes::ParamType::NrcConst
+                    | datatypes::ParamType::System
+            ) {
+                return Err(DiagServiceError::InvalidDatabase(
+                    "Cannot determine length of unsupported response parameter".to_owned(),
+                ));
+            }
+
+            if let Some((key_type, key_name)) = referenced_key(param)
+                && !decoded.contains_key(&key_name)
+            {
+                let key = params
+                    .iter()
+                    .find(|candidate| {
+                        candidate.has_byte_position()
+                            && candidate
+                                .param_type()
+                                .is_ok_and(|kind| key_type.matches(&kind))
+                            && candidate.short_name() == Some(key_name.as_str())
+                    })
+                    .ok_or_else(|| {
+                        DiagServiceError::InvalidDatabase(format!(
+                            "Referenced response key '{key_name}' has not been decoded"
+                        ))
+                    })?;
+                payload.set_last_read_byte_pos(key.byte_position() as usize);
+                self.map_param_from_uds(
+                    service,
+                    &key_name,
+                    &mut payload,
+                    &mut decoded,
+                    ParamContext::new(key, 0),
+                )?;
+            }
+
+            let name = param.short_name().ok_or_else(|| {
+                DiagServiceError::InvalidDatabase(
+                    "Unable to find short name for response parameter".to_owned(),
+                )
+            })?;
+            payload.set_last_read_byte_pos(position);
+            let context = if param.has_byte_position() {
+                ParamContext::new(param, 0)
+            } else {
+                ParamContext::new(param, position).with_relative_position()
+            };
+            self.map_param_from_uds(service, name, &mut payload, &mut decoded, context)?;
+            if payload.pos() != 0 {
+                return Err(DiagServiceError::InvalidDatabase(
+                    "Cannot determine response parameter length after consuming payload".to_owned(),
+                ));
+            }
+            next_position = Some(response_parameter_end(
+                param,
+                bytes,
+                position,
+                payload.last_read_byte_pos(),
+            ));
+        }
+        Ok((data_offset.unwrap_or(0), positions))
     }
 
     /// Looks up the first positive response and resolves its raw payload layout.
@@ -1845,6 +1983,45 @@ impl<S: SecurityPlugin> EcuManager<S> {
     }
 }
 
+fn response_parameter_end(
+    param: &datatypes::Parameter<'_>,
+    bytes: &[u8],
+    position: usize,
+    mut end: usize,
+) -> usize {
+    // MIN-MAX decoded values exclude the terminator, but the next parameter follows it.
+    if let Some(coded_type) = param
+        .specific_data_as_value()
+        .and_then(|value| value.dop())
+        .and_then(|dop| dop.specific_data_as_normal_dop())
+        .map(datatypes::NormalDop)
+        .and_then(|dop| dop.diag_coded_type().ok())
+        && let datatypes::DiagCodedTypeVariant::MinMaxLength(length) = coded_type.type_()
+        && length
+            .max_length
+            .is_none_or(|max| end.saturating_sub(position) < max as usize)
+    {
+        let terminator = match length.termination {
+            datatypes::Termination::Zero => Some(0),
+            datatypes::Termination::HexFF => Some(0xFF),
+            datatypes::Termination::EndOfPdu => None,
+        };
+        let width = if coded_type.base_datatype() == datatypes::DataType::Unicode2String {
+            2
+        } else {
+            1
+        };
+        if let Some(terminator) = terminator
+            && bytes
+                .get(end..end.saturating_add(width))
+                .is_some_and(|slice| slice.iter().all(|byte| *byte == terminator))
+        {
+            end = end.saturating_add(width);
+        }
+    }
+    end
+}
+
 fn map_param_reserved_from_uds(
     param_name: &str,
     uds_payload: &mut Payload,
@@ -2104,26 +2281,202 @@ fn physical_base_type(normal_dop: &datatypes::NormalDop) -> Option<datatypes::Da
 
 #[cfg(test)]
 mod tests {
-    use cda_interfaces::diagservices::DiagServiceResponseType;
+    use cda_database::datatypes::{
+        CompuCategory, DataType, DiagCodedTypeVariant, ResponseType,
+        database_builder::EcuDataBuilder,
+    };
+    use cda_interfaces::{DiagCommType, Protocol, diagservices::DiagServiceResponseType};
     use cda_plugin_security::DefaultSecurityPluginData;
     use serde_json::json;
 
     use super::*;
-    use crate::diag_kernel::test_utils::ecu_manager_builder::{
-        EndOfPduStructureType, SID_PARM_NAME, create_ecu_manager_dlf_sibling_no_byte_pos,
-        create_ecu_manager_env_data_no_wildcard, create_ecu_manager_with_dtc,
-        create_ecu_manager_with_dynamic_length_field_service,
-        create_ecu_manager_with_dynamic_length_field_service_and_count_compu,
-        create_ecu_manager_with_end_pdu_service, create_ecu_manager_with_env_data_desc,
-        create_ecu_manager_with_env_data_desc_wildcard, create_ecu_manager_with_mux_service,
-        create_ecu_manager_with_mux_service_and_default_case,
-        create_ecu_manager_with_param_length_info_service,
-        create_ecu_manager_with_param_length_info_service_ordered,
-        create_ecu_manager_with_phys_const_normal_dop_service,
-        create_ecu_manager_with_phys_const_structure_dop_service,
-        create_ecu_manager_with_static_field_service, create_ecu_manager_with_struct_service,
-        create_ecu_manager_with_table_struct_service,
+    use crate::diag_kernel::test_utils::{
+        db_builder::finish_db,
+        ecu_manager_builder::{
+            EndOfPduStructureType, SID_PARM_NAME, create_ecu_manager_dlf_sibling_no_byte_pos,
+            create_ecu_manager_env_data_no_wildcard, create_ecu_manager_with_dtc,
+            create_ecu_manager_with_dynamic_length_field_service,
+            create_ecu_manager_with_dynamic_length_field_service_and_count_compu,
+            create_ecu_manager_with_end_pdu_service, create_ecu_manager_with_env_data_desc,
+            create_ecu_manager_with_env_data_desc_wildcard, create_ecu_manager_with_mux_service,
+            create_ecu_manager_with_mux_service_and_default_case,
+            create_ecu_manager_with_param_length_info_service,
+            create_ecu_manager_with_param_length_info_service_ordered,
+            create_ecu_manager_with_phys_const_normal_dop_service,
+            create_ecu_manager_with_phys_const_structure_dop_service,
+            create_ecu_manager_with_static_field_service, create_ecu_manager_with_struct_service,
+            create_ecu_manager_with_table_struct_service, new_ecu_manager,
+        },
+        mdd_type_builder::{create_sid_param, new_diag_comm, new_diag_service},
     };
+
+    #[tokio::test]
+    async fn variable_predecessor_resolves_raw_data_offset() {
+        for (later_positioned_data, first_data_is_positioned) in
+            [(false, false), (true, false), (false, true)]
+        {
+            let mut db = EcuDataBuilder::new();
+            let protocol_name = Protocol::default().to_string();
+            let protocol = db.create_protocol(&protocol_name, None, None, None);
+            let byte_type = db.create_diag_coded_type_standard_length(8, DataType::ByteField);
+            let variable_type = db.create_diag_coded_type(
+                None,
+                DataType::ByteField,
+                true,
+                DiagCodedTypeVariant::LeadingLengthInfo(8),
+            );
+            let compu = db.create_compu_method(CompuCategory::Identical, None, None);
+            let byte_dop = db.create_regular_normal_dop("byte", byte_type, compu);
+            let variable_dop = db.create_regular_normal_dop("variable", variable_type, compu);
+            let sid = create_sid_param!(db, "response_sid", 0x62u8);
+            let variable = if first_data_is_positioned {
+                db.create_value_param_with_semantic("variable", "DATA", variable_dop, 1)
+            } else {
+                db.create_value_param_with_semantic("variable", "PREAMBLE", variable_dop, 1)
+            };
+            let data =
+                db.create_value_param_no_byte_pos_with_semantic("data", byte_dop, Some("DATA"));
+            let mut params = vec![sid, variable, data];
+            if later_positioned_data {
+                params.push(db.create_value_param_with_semantic("later", "DATA", byte_dop, 5));
+            }
+            let response = db.create_response(ResponseType::Positive, Some(params), None);
+            let request_sid = create_sid_param!(db, "request_sid", 0x22u8);
+            let request = db.create_request(Some(vec![request_sid]), None);
+            let comm = new_diag_comm!(db, "TestRawOffset", protocol);
+            let service = new_diag_service!(db, comm, request, vec![response], vec![]);
+            let ecu = new_ecu_manager(finish_db!(db, protocol, vec![service]));
+            let diag_comm = DiagComm::new("TestRawOffset".to_owned(), DiagCommType::Data);
+            let payload = create_payload(vec![0x62, 2, 0xAA, 0xBB, 0xCC, 0xDD]);
+
+            for map_to_json in [false, true] {
+                let result = ecu
+                    .convert_from_uds(&diag_comm, &payload, map_to_json, None)
+                    .await;
+                let expected = if first_data_is_positioned {
+                    vec![2, 0xAA, 0xBB, 0xCC, 0xDD]
+                } else {
+                    vec![0xCC, 0xDD]
+                };
+                let response = result.expect("valid response should be accepted");
+                assert_eq!(response.data, expected);
+                if map_to_json {
+                    let mapped = response
+                        .serialize_to_json(cda_interfaces::BinaryEncoding::Hex)
+                        .unwrap();
+                    assert_eq!(mapped.data.get("data"), Some(&json!("0xCC")));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn runtime_data_offset_resolves_length_key_before_or_after_field() {
+        for key_first in [true, false] {
+            let mut db = EcuDataBuilder::new();
+            let protocol_name = Protocol::default().to_string();
+            let protocol = db.create_protocol(&protocol_name, None, None, None);
+            let compu = db.create_compu_method(CompuCategory::Identical, None, None);
+            let byte_type = db.create_diag_coded_type_standard_length(8, DataType::ByteField);
+            let key_type = db.create_diag_coded_type_standard_length(8, DataType::UInt32);
+            let variable_type =
+                db.create_diag_coded_type_param_length_info("length", DataType::ByteField);
+            let byte_dop = db.create_regular_normal_dop("byte", byte_type, compu);
+            let key_dop = db.create_regular_normal_dop("key", key_type, compu);
+            let variable_dop = db.create_regular_normal_dop("variable", variable_type, compu);
+            let sid = create_sid_param!(db, "response_sid", 0x62u8);
+            let key = db.create_length_key_param("length", key_dop, 1, 0);
+            let variable = db.create_value_param("variable", variable_dop, 2, 0);
+            let data =
+                db.create_value_param_no_byte_pos_with_semantic("data", byte_dop, Some("DATA"));
+            let params = if key_first {
+                vec![sid, key, variable, data]
+            } else {
+                vec![sid, variable, data, key]
+            };
+            let response = db.create_response(ResponseType::Positive, Some(params), None);
+            let request_sid = create_sid_param!(db, "request_sid", 0x22u8);
+            let request = db.create_request(Some(vec![request_sid]), None);
+            let comm = new_diag_comm!(db, "TestLengthKeyOffset", protocol);
+            let service = new_diag_service!(db, comm, request, vec![response], vec![]);
+            let ecu = new_ecu_manager(finish_db!(db, protocol, vec![service]));
+            let diag_comm = DiagComm::new("TestLengthKeyOffset".to_owned(), DiagCommType::Data);
+
+            for map_to_json in [false, true] {
+                for bytes in [vec![0x62, 0, 0xCC], vec![0x62, 2, 0xAA, 0xBB, 0xCC]] {
+                    let response = ecu
+                        .convert_from_uds(&diag_comm, &create_payload(bytes), map_to_json, None)
+                        .await
+                        .expect("length-key response should be accepted");
+                    assert_eq!(response.data, [0xCC]);
+                }
+                assert!(
+                    ecu.convert_from_uds(
+                        &diag_comm,
+                        &create_payload(vec![0x62, 4, 0xAA]),
+                        map_to_json,
+                        None,
+                    )
+                    .await
+                    .is_err()
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn runtime_data_offset_skips_variable_field_terminator() {
+        let mut db = EcuDataBuilder::new();
+        let protocol_name = Protocol::default().to_string();
+        let protocol = db.create_protocol(&protocol_name, None, None, None);
+        let compu = db.create_compu_method(CompuCategory::Identical, None, None);
+        let byte_type = db.create_diag_coded_type_standard_length(8, DataType::ByteField);
+        let variable_type = db.create_diag_coded_type(
+            None,
+            DataType::ByteField,
+            true,
+            DiagCodedTypeVariant::MinMaxLength(datatypes::MinMaxLengthType {
+                min_length: 0,
+                max_length: Some(4),
+                termination: datatypes::Termination::Zero,
+            }),
+        );
+        let byte_dop = db.create_regular_normal_dop("byte", byte_type, compu);
+        let variable_dop = db.create_regular_normal_dop("variable", variable_type, compu);
+        let sid = create_sid_param!(db, "response_sid", 0x62u8);
+        let variable = db.create_value_param("variable", variable_dop, 1, 0);
+        let data = db.create_value_param_no_byte_pos_with_semantic("data", byte_dop, Some("DATA"));
+        let response = db.create_response(
+            ResponseType::Positive,
+            Some(vec![sid, variable, data]),
+            None,
+        );
+        let request_sid = create_sid_param!(db, "request_sid", 0x22u8);
+        let request = db.create_request(Some(vec![request_sid]), None);
+        let comm = new_diag_comm!(db, "TestTerminatedOffset", protocol);
+        let service = new_diag_service!(db, comm, request, vec![response], vec![]);
+        let ecu = new_ecu_manager(finish_db!(db, protocol, vec![service]));
+        let diag_comm = DiagComm::new("TestTerminatedOffset".to_owned(), DiagCommType::Data);
+
+        for map_to_json in [false, true] {
+            let response = ecu
+                .convert_from_uds(
+                    &diag_comm,
+                    &create_payload(vec![0x62, 0xAA, 0xBB, 0, 0xCC]),
+                    map_to_json,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.data, [0xCC]);
+            if map_to_json {
+                let mapped = response
+                    .serialize_to_json(cda_interfaces::BinaryEncoding::Hex)
+                    .unwrap();
+                assert_eq!(mapped.data.get("data"), Some(&json!("0xCC")));
+            }
+        }
+    }
 
     fn create_payload(data: Vec<u8>) -> cda_interfaces::ServicePayload {
         cda_interfaces::ServicePayload {

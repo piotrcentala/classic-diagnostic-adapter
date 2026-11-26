@@ -958,6 +958,16 @@ impl<'a> EcuDataBuilder<'a> {
         name: &'a str,
         dop: WIPOffset<dataformat::DOP<'a>>,
     ) -> WIPOffset<dataformat::Param<'a>> {
+        self.create_value_param_no_byte_pos_with_semantic(name, dop, None)
+    }
+
+    /// Creates a VALUE param with an optional semantic and no BYTE-POSITION.
+    pub fn create_value_param_no_byte_pos_with_semantic(
+        &mut self,
+        name: &'a str,
+        dop: WIPOffset<dataformat::DOP<'a>>,
+        semantic: Option<&'a str>,
+    ) -> WIPOffset<dataformat::Param<'a>> {
         let specific_data = Some(
             dataformat::ParamSpecificData::tag_as_value(dataformat::Value::create(
                 &mut self.fbb,
@@ -972,7 +982,7 @@ impl<'a> EcuDataBuilder<'a> {
         self.create_param(&ParameterParams {
             param_type: dataformat::ParamType::VALUE,
             short_name: Some(name),
-            semantic: None,
+            semantic,
             sdgs: None,
             physical_default_value: None,
             byte_position: None,
